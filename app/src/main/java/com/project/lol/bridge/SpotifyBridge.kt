@@ -3,23 +3,33 @@ package com.project.lol.bridge
 import android.app.Activity
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.widget.Toast
 import com.project.lol.R
+import com.project.lol.offline.DownloadManager
 import com.project.lol.service.MediaNotificationService
+import com.project.lol.spicy.SpicyLyricsClient
+import com.project.lol.util.Logger
+import com.project.lol.webview.WebViewHost
 import com.project.lol.webview.helpers.AdIdStore
+import com.project.lol.webview.helpers.NavToken
 import org.json.JSONArray
 import org.json.JSONObject
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import java.util.Locale
-import com.project.lol.offline.DownloadManager
-import com.project.lol.spicy.SpicyLyricsClient
-import com.project.lol.util.Logger
-import com.project.lol.webview.helpers.NavToken
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.FutureTask
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class SpotifyBridge(activityRef: WeakReference<Activity>) {
 
@@ -36,13 +46,39 @@ class SpotifyBridge(activityRef: WeakReference<Activity>) {
             "sec-ch-ua-model"
         )
 
+        private val REQUEST_ID_REGEX = Regex("[A-Za-z0-9_-]{1,64}")
+        private val TEXT_MIME_HINTS = listOf("json", "text", "xml", "javascript", "form-urlencoded")
+
         private const val TAG = "bridge"
         private const val CALL = "bridge.call"
+    }
+
+    private class PendingRequest(
+        val connection: AtomicReference<HttpURLConnection?>,
+        val task: FutureTask<Unit>
+    ) {
+        fun cancel() {
+            task.cancel(true)
+            runCatching { connection.getAndSet(null)?.disconnect() }
+        }
     }
 
     @Volatile
     private var activityRef = activityRef
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val pendingNetwork = ConcurrentHashMap<String, PendingRequest>()
+    private val networkExecutor = ThreadPoolExecutor(
+        2, 4, 30L, TimeUnit.SECONDS, ArrayBlockingQueue(48),
+        { runnable -> Thread(runnable, "spl-network-bridge").apply { isDaemon = true } },
+        ThreadPoolExecutor.AbortPolicy()
+    )
+
+    private inline fun postIfCurrent(crossinline action: () -> Unit) {
+        val generation = NavToken.current()
+        mainHandler.post {
+            if (generation == NavToken.current()) action()
+        }
+    }
 
     fun rebind(ref: WeakReference<Activity>) {
         activityRef = ref
@@ -158,17 +194,20 @@ class SpotifyBridge(activityRef: WeakReference<Activity>) {
 
     @JavascriptInterface
     fun recMediaPosition(position: Long) {
-        Logger.v(CALL, "position=$position")
-        onMediaPosition?.invoke(position)
-        MediaNotificationService.instance?.updatePlaybackPosition(position)
+        postIfCurrent {
+            Logger.v(CALL, "position=$position")
+            onMediaPosition?.invoke(position)
+            MediaNotificationService.instance?.updatePlaybackPosition(position)
+        }
     }
 
     @JavascriptInterface
     fun recMediaStatus(json: String?) {
-        json?.let {
-            Logger.d(CALL, "media status (${it.length} chars): ${it.take(180)}")
-            onMediaStatus?.invoke(it)
-            MediaNotificationService.instance?.updateFromMediaStatus(it)
+        if (json.isNullOrBlank()) return
+        postIfCurrent {
+            Logger.d(CALL, "media status (${json.length} chars)")
+            onMediaStatus?.invoke(json)
+            MediaNotificationService.instance?.updateFromMediaStatus(json)
         }
     }
 
@@ -324,19 +363,135 @@ class SpotifyBridge(activityRef: WeakReference<Activity>) {
         DownloadManager.cancelAll()
     }
 
+    private fun permittedHost(url: String): String? {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return null
+        val allowed = uri.scheme.equals("https", true) && uri.userInfo == null && (
+            host == "spotify.com" || host.endsWith(".spotify.com") ||
+                host == "scdn.co" || host.endsWith(".scdn.co") ||
+                host == "music.163.com"
+            )
+        return if (allowed) host else null
+    }
+
+    private fun deliverBridgeResult(id: String, jsFunction: String, payload: String, generation: Long) {
+        if (generation != NavToken.current()) return
+        val webView = WebViewHost.webView ?: return
+        webView.post {
+            if (generation != NavToken.current() || WebViewHost.webView !== webView) return@post
+            webView.evaluateJavascript(
+                "if(typeof window.$jsFunction==='function')window.$jsFunction(" +
+                    "${JSONObject.quote(id)},${JSONObject.quote(payload)});",
+                null
+            )
+        }
+    }
+
+    private fun submitAsync(
+        id: String,
+        jsFunction: String,
+        fallbackPayload: String,
+        action: (AtomicReference<HttpURLConnection?>) -> String
+    ) {
+        if (!REQUEST_ID_REGEX.matches(id)) return
+        val generation = NavToken.current()
+        val connRef = AtomicReference<HttpURLConnection?>(null)
+        lateinit var entry: PendingRequest
+        val task = FutureTask(Runnable {
+            try {
+                val response = action(connRef)
+                if (!Thread.currentThread().isInterrupted) {
+                    deliverBridgeResult(id, jsFunction, response, generation)
+                }
+            } finally {
+                connRef.set(null)
+                pendingNetwork.remove(id, entry)
+            }
+        }, Unit)
+        entry = PendingRequest(connRef, task)
+        if (pendingNetwork.putIfAbsent(id, entry) != null) return
+        try {
+            networkExecutor.execute(task)
+        } catch (_: RejectedExecutionException) {
+            pendingNetwork.remove(id, entry)
+            deliverBridgeResult(id, jsFunction, fallbackPayload, generation)
+        }
+    }
+
+    fun cancelAllNativeRequests() {
+        val entries = pendingNetwork.values.toList()
+        pendingNetwork.clear()
+        entries.forEach { it.cancel() }
+    }
+
+    fun closeNetworkBridge() {
+        cancelAllNativeRequests()
+        networkExecutor.shutdownNow()
+    }
+
     @Suppress("unused")
     @JavascriptInterface
-    fun nFetch(url: String, optsJson: String?): String {
-        val errorResult = { e: Exception ->
+    fun cancelFetch(id: String) {
+        pendingNetwork.remove(id)?.cancel()
+    }
+
+    @Suppress("unused")
+    @JavascriptInterface
+    fun nFetchAsync(id: String, url: String, optsJson: String?) {
+        val host = permittedHost(url)
+        if (host == null) {
+            if (REQUEST_ID_REGEX.matches(id)) {
+                deliverBridgeResult(
+                    id, "__splNativeFetchDone",
+                    "{\"status\":0,\"body\":\"URL not permitted\",\"headers\":{}}",
+                    NavToken.current()
+                )
+            }
+            return
+        }
+        submitAsync(
+            id = id,
+            jsFunction = "__splNativeFetchDone",
+            fallbackPayload = "{\"status\":0,\"body\":\"Native network queue full\",\"headers\":{}}"
+        ) { connRef ->
+            executeFetch(url, host, optsJson, connRef)
+        }
+    }
+
+    @Suppress("unused")
+    @JavascriptInterface
+    fun spicyLyricsAsync(id: String, trackId: String?, title: String?, artist: String?, duration: Int) {
+        submitAsync(id = id, jsFunction = "__splNativeLyricsDone", fallbackPayload = "null") {
+            val cleanId = trackId?.trim().orEmpty()
+            if (cleanId.length != 22) return@submitAsync "null"
             try {
+                val payload = SpicyLyricsClient.fetch(cleanId, title?.trim(), artist?.trim(), duration)
+                Logger.d(
+                    TAG,
+                    "spicyLyrics $cleanId [${title ?: "-"}] dur=$duration -> ${if (payload == null) "miss" else "${payload.length} bytes"}"
+                )
+                payload ?: "null"
+            } catch (e: Exception) {
+                Logger.e(TAG, "spicyLyrics failed $cleanId", e)
+                "null"
+            }
+        }
+    }
+
+    private fun executeFetch(
+        url: String,
+        host: String,
+        optsJson: String?,
+        connRef: AtomicReference<HttpURLConnection?>
+    ): String {
+        val errorResult = { e: Exception ->
+            runCatching {
                 JSONObject().apply {
                     put("status", 0)
                     put("body", e.toString())
                     put("headers", JSONObject())
                 }.toString()
-            } catch (_: Exception) {
-                "{\"status\":0,\"body\":\"error\",\"headers\":{}}"
-            }
+            }.getOrDefault("{\"status\":0,\"body\":\"error\",\"headers\":{}}")
         }
 
         var conn: HttpURLConnection? = null
@@ -349,31 +504,35 @@ class SpotifyBridge(activityRef: WeakReference<Activity>) {
 
             Logger.d(TAG, "nFetch $method ${url.take(140)} body=${body?.length ?: 0} headers=${headersJson.length()}")
 
-            conn = URL(url).openConnection() as HttpURLConnection
-            conn.apply {
-                requestMethod = method
-                connectTimeout = 10000
-                readTimeout = 10000
+            conn = (URL(url).openConnection() as HttpURLConnection).also { c ->
+                connRef.set(c)
+                if (Thread.currentThread().isInterrupted) {
+                    c.disconnect()
+                    throw InterruptedException("Native fetch cancelled")
+                }
+                c.requestMethod = method
+                c.connectTimeout = 10000
+                c.readTimeout = 10000
                 val keys = headersJson.keys()
                 while (keys.hasNext()) {
                     val key = keys.next()
                     if (!FILTERED_HEADERS.contains(key.lowercase(Locale.ROOT))) {
-                        setRequestProperty(key, headersJson.getString(key))
+                        c.setRequestProperty(key, headersJson.getString(key))
                     }
                 }
-                setRequestProperty("User-Agent", DESKTOP_UA)
-                setRequestProperty("sec-ch-ua-platform", "\"Windows\"")
-                setRequestProperty("sec-ch-ua-mobile", "?0")
-                setRequestProperty("sec-ch-ua", "\"Not;A=Brand\";v=\"8\", \"Chromium\";v=\"150\", \"Google Chrome\";v=\"150\"")
-                if (url.contains("spclient.spotify.com") || url.contains("scdn.co") || url.contains("spotify.com")) {
-                    setRequestProperty("Origin", "https://open.spotify.com")
-                    setRequestProperty("Referer", "https://open.spotify.com/")
+                c.setRequestProperty("User-Agent", DESKTOP_UA)
+                c.setRequestProperty("sec-ch-ua-platform", "\"Windows\"")
+                c.setRequestProperty("sec-ch-ua-mobile", "?0")
+                c.setRequestProperty("sec-ch-ua", "\"Not;A=Brand\";v=\"8\", \"Chromium\";v=\"150\", \"Google Chrome\";v=\"150\"")
+                if (host == "spotify.com" || host.endsWith(".spotify.com") || host == "scdn.co" || host.endsWith(".scdn.co")) {
+                    c.setRequestProperty("Origin", "https://open.spotify.com")
+                    c.setRequestProperty("Referer", "https://open.spotify.com/")
                 }
                 val cookie = CookieManager.getInstance().getCookie(url)
-                if (!cookie.isNullOrEmpty()) setRequestProperty("Cookie", cookie)
+                if (!cookie.isNullOrEmpty()) c.setRequestProperty("Cookie", cookie)
                 if (!body.isNullOrEmpty()) {
-                    doOutput = true
-                    outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                    c.doOutput = true
+                    c.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
                 }
             }
 
@@ -387,8 +546,11 @@ class SpotifyBridge(activityRef: WeakReference<Activity>) {
             CookieManager.getInstance().flush()
 
             val stream = if (code >= 400) conn.errorStream else conn.inputStream
-            val responseBody = stream?.use { it.readBytes().toString(Charsets.UTF_8) } ?: ""
-            Logger.d(TAG, "nFetch <- $code ${responseBody.length} bytes ${url.take(100)}")
+            val rawBytes = stream?.use { it.readBytes() } ?: ByteArray(0)
+            val mime = conn.contentType.orEmpty().lowercase(Locale.ROOT)
+            val binary = mime.isNotBlank() && TEXT_MIME_HINTS.none { mime.contains(it) }
+            val responseBody = if (binary) "" else rawBytes.toString(Charsets.UTF_8)
+            Logger.d(TAG, "nFetch <- $code ${rawBytes.size} bytes")
 
             val responseHeaders = JSONObject()
             headerFields.forEach { (key, values) ->
@@ -397,31 +559,17 @@ class SpotifyBridge(activityRef: WeakReference<Activity>) {
             JSONObject().apply {
                 put("status", code)
                 put("body", responseBody)
+                if (binary) put("bodyBase64", Base64.encodeToString(rawBytes, Base64.NO_WRAP))
                 put("headers", responseHeaders)
             }.toString()
         } catch (e: Exception) {
-            Logger.e(TAG, "nFetch failed ${url.take(140)}", e)
+            if (!Thread.currentThread().isInterrupted) {
+                Logger.e(TAG, "nFetch failed ${url.take(140)}", e)
+            }
             errorResult(e)
         } finally {
-            try { conn?.disconnect() } catch (_: Exception) {}
-        }
-    }
-
-    @Suppress("unused")
-    @JavascriptInterface
-    fun spicyLyrics(trackId: String?, title: String?, artist: String?, duration: Int): String {
-        val id = trackId?.trim().orEmpty()
-        if (id.length != 22) return "null"
-        return try {
-            val payload = SpicyLyricsClient.fetch(id, title?.trim(), artist?.trim(), duration)
-            Logger.d(
-                TAG,
-                "spicyLyrics $id [${title ?: "-"}] dur=$duration -> ${if (payload == null) "miss" else "${payload.length} bytes"}"
-            )
-            payload ?: "null"
-        } catch (e: Exception) {
-            Logger.e(TAG, "spicyLyrics failed $id", e)
-            "null"
+            connRef.set(null)
+            runCatching { conn?.disconnect() }
         }
     }
 }

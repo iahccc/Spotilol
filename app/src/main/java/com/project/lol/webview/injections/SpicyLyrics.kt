@@ -6,88 +6,150 @@ object SpicyLyrics {
             if (window.__spicyLyrics) return;
             window.__spicyLyrics = true;
 
-            var cache = {};
+            var cache = Object.create(null);
+            var inFlight = Object.create(null);
+            var pending = Object.create(null);
+            var seq = 0, generation = 0, activeId = null, nudgeTimer = null;
 
-            function enabled(){ return window.__spicyLyricsEnabled !== false; }
+            function enabled() { return window.__spicyLyricsEnabled !== false; }
 
-            function idFromUri(uri){
+            function idFromUri(uri) {
                 var m = /spotify:track:([A-Za-z0-9]{22})/.exec(uri || '');
                 return m ? m[1] : null;
             }
 
-            function trackMeta(){
+            function trackMeta() {
                 try {
-                    var t = document.querySelector('[data-testid="context-item-info-title"]');
-                    var a = document.querySelector('[data-testid="context-item-info-artist"]');
+                    var title = '', artist = '', dur = 0;
+                    if (typeof window.splCurrentTrackSnapshot === 'function') {
+                        var snap = window.splCurrentTrackSnapshot();
+                        if (snap) {
+                            title = String(snap.name || '').trim();
+                            artist = String(snap.artist || '').trim();
+                        }
+                    }
+                    if (!title) {
+                        var t = document.querySelector('[data-testid="context-item-info-title"]');
+                        if (t) title = (t.textContent || '').trim();
+                    }
+                    if (!artist) {
+                        var a = document.querySelector('[data-testid="context-item-info-artist"]');
+                        if (a) artist = (a.textContent || '').trim();
+                    }
                     var d = document.querySelector('[data-testid="playback-duration"]');
-                    var title = t ? (t.textContent || '').trim() : '';
-                    var artist = a ? (a.textContent || '').trim() : '';
-                    var dur = 0;
                     if (d) {
                         var parts = (d.textContent || '').trim().split(':');
                         if (parts.length === 2) dur = (parseInt(parts[0], 10) || 0) * 60 + (parseInt(parts[1], 10) || 0);
                     }
                     if (!title) {
                         var dt = (document.title || '').split(' \u2022 ');
-                        if (dt.length >= 2) { title = dt[0].trim(); if (!artist) artist = dt[1].trim(); }
+                        if (dt.length >= 2) {
+                            title = dt[0].trim();
+                            if (!artist) artist = dt[1].trim();
+                        }
                     }
                     return { title: title, artist: artist, duration: dur };
-                } catch(e){ return { title:'', artist:'', duration:0 }; }
+                } catch (e) { return { title: '', artist: '', duration: 0 }; }
             }
 
-            function resolve(id){
-                if (!enabled() || !id || id.length !== 22) return null;
-                if (Object.prototype.hasOwnProperty.call(cache, id)) return cache[id];
+            window.__splNativeLyricsDone = function(requestId, raw) {
+                var task = pending[requestId];
+                if (!task) return;
+                delete pending[requestId];
+                clearTimeout(task.timer);
+                var result = null;
+                try { if (raw && raw !== 'null') result = JSON.parse(raw); } catch (e) {}
+                task.resolve({ cancelled: false, payload: result });
+            };
+
+            function cancelPending(requestId) {
+                var task = pending[requestId];
+                if (!task) return;
+                delete pending[requestId];
+                clearTimeout(task.timer);
+                if (task.id && inFlight[task.id]) delete inFlight[task.id];
+                try { AndBridge.cancelFetch(requestId); } catch (e) {}
+                task.resolve({ cancelled: true, payload: null });
+            }
+
+            function queryNative(id, meta) {
+                return new Promise(function(resolve) {
+                    var requestId = 'lyr' + Date.now().toString(36) + (++seq).toString(36);
+                    var timer = setTimeout(function() { cancelPending(requestId); }, 22000);
+                    pending[requestId] = { resolve: resolve, timer: timer, id: id };
+                    try {
+                        AndBridge.spicyLyricsAsync(requestId, id, meta.title, meta.artist, meta.duration);
+                    } catch (e) {
+                        clearTimeout(timer);
+                        delete pending[requestId];
+                        resolve({ cancelled: true, payload: null });
+                    }
+                });
+            }
+
+            function resolve(id) {
+                if (!enabled() || !id || id.length !== 22) return Promise.resolve(null);
+                if (Object.prototype.hasOwnProperty.call(cache, id)) return Promise.resolve(cache[id]);
+                if (inFlight[id]) return inFlight[id];
+
                 var meta = trackMeta();
-                var payload = null;
-                try {
-                    var raw = AndBridge.spicyLyrics(id, meta.title, meta.artist, meta.duration);
-                    if (raw && raw !== 'null') payload = JSON.parse(raw);
-                } catch(e){ payload = null; }
-                var unsynced = payload && payload.lyrics && payload.lyrics.syncType === 'UNSYNCED';
-                if (!(unsynced && !meta.title)) cache[id] = payload;
-                return payload;
+                var version = generation;
+                var task = queryNative(id, meta).then(function(outcome) {
+                    if (inFlight[id] === task) delete inFlight[id];
+                    if (outcome.cancelled || version !== generation) return null;
+                    var payload = outcome.payload;
+                    var unsynced = payload && payload.lyrics && payload.lyrics.syncType === 'UNSYNCED';
+                    if (!(unsynced && !meta.title)) cache[id] = payload;
+                    return payload;
+                }).catch(function() {
+                    if (inFlight[id] === task) delete inFlight[id];
+                    return null;
+                });
+                inFlight[id] = task;
+                return task;
             }
 
-            function patchMetadata(json){
+            function patchMetadata(json) {
                 if (!json || json.has_lyrics !== undefined) return false;
                 var id = idFromUri(json.canonical_uri);
                 if (!id) return false;
-                if (!resolve(id)) return false;
-                json.has_lyrics = true;
-                return true;
+                if (cache[id]) {
+                    json.has_lyrics = true;
+                    return true;
+                }
+                // Warm lyrics cache asynchronously without delaying track metadata.
+                resolve(id);
+                return false;
             }
 
-            function jsonResponse(obj){
+            function jsonResponse(obj) {
                 var h = new Headers();
                 h.set('content-type', 'application/json');
                 return new Response(JSON.stringify(obj), { status: 200, statusText: 'OK', headers: h });
             }
 
             var prev = window.fetch.bind(window);
-
-            window.fetch = function(input, init){
+            window.fetch = function(input, init) {
                 if (!enabled()) return prev(input, init);
                 var url = typeof input === 'string' ? input : (input && input.url) || '';
                 var isMeta = url.indexOf('metadata/4/track/') !== -1;
                 var lyr = /color-lyrics\/v2\/track\/([A-Za-z0-9]{22})/.exec(url);
                 if (!isMeta && !lyr) return prev(input, init);
-                return prev(input, init).then(function(resp){
+                return prev(input, init).then(function(resp) {
                     if (isMeta) {
                         if (resp.status !== 200) return resp;
-                        return resp.clone().json().then(function(json){
-                            if (!patchMetadata(json)) return resp;
-                            return jsonResponse(json);
-                        }).catch(function(){ return resp; });
+                        return resp.clone().json().then(function(json) {
+                            return patchMetadata(json) ? jsonResponse(json) : resp;
+                        }).catch(function() { return resp; });
                     }
                     if (resp.status !== 404) return resp;
-                    var payload = resolve(lyr[1]);
-                    if (!payload) return resp;
-                    return jsonResponse(payload);
+                    return resolve(lyr[1]).then(function(payload) {
+                        return payload ? jsonResponse(payload) : resp;
+                    }).catch(function() { return resp; });
                 });
             };
 
-            function nudgeAvailability(){
+            function nudgeAvailability() {
                 try {
                     var btn = document.querySelector('button[data-testid="lyrics-button"]');
                     if (!btn) return false;
@@ -111,28 +173,41 @@ object SpicyLyrics {
                     if (!obs || typeof obs.refetch !== 'function') return false;
                     obs.refetch();
                     return true;
-                } catch(e) { return false; }
+                } catch (e) { return false; }
             }
 
-            function armTrackWatch(){
+            function armTrackWatch() {
                 if (typeof window.splOnTrackChange !== 'function') return;
-                window.splOnTrackChange(function(uri, id){
+                window.splOnTrackChange(function(uri, id) {
                     if (!enabled() || !id) return;
-                    if (!resolve(id)) return;
-                    var tries = 0;
-                    var iv = setInterval(function(){
-                        tries++;
-                        var b = document.querySelector('button[data-testid="lyrics-button"]');
-                        if (b && !b.disabled) { clearInterval(iv); return; }
-                        nudgeAvailability();
-                        if (tries >= 8) clearInterval(iv);
-                    }, 2500);
+                    activeId = id;
+                    if (nudgeTimer) { clearInterval(nudgeTimer); nudgeTimer = null; }
+                    Object.keys(pending).forEach(function(key) {
+                        if (pending[key] && pending[key].id !== id) cancelPending(key);
+                    });
+                    resolve(id).then(function(payload) {
+                        if (!payload || activeId !== id) return;
+                        var tries = 0;
+                        nudgeTimer = setInterval(function() {
+                            tries++;
+                            if (activeId !== id) { clearInterval(nudgeTimer); nudgeTimer = null; return; }
+                            var b = document.querySelector('button[data-testid="lyrics-button"]');
+                            if (b && !b.disabled) { clearInterval(nudgeTimer); nudgeTimer = null; return; }
+                            nudgeAvailability();
+                            if (tries >= 8) { clearInterval(nudgeTimer); nudgeTimer = null; }
+                        }, 2500);
+                    });
                 });
             }
 
             window.spicyLyrics = {
-                refresh: function(){ cache = {}; },
-                has: function(id){ return !!resolve(id); },
+                refresh: function() {
+                    generation++;
+                    cache = Object.create(null);
+                    inFlight = Object.create(null);
+                    Object.keys(pending).forEach(cancelPending);
+                },
+                has: function(id) { return !!cache[id]; },
                 nudge: nudgeAvailability
             };
 
