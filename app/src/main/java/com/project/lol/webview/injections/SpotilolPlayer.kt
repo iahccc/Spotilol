@@ -24,11 +24,26 @@ object SpotilolPlayer {
     val CONTENT: String = listOf(PART_1, PART_2).joinToString("")
 
     private const val PART_1 = """
+            if(!window.__splPlayClickBound){
+                window.__splPlayClickBound=true;
+                document.addEventListener('click',function(e){
+                    var t=e.target;
+                    if(t && typeof t.closest==='function' &&
+                       t.closest('[data-testid="tracklist-row"],[data-testid="play-button"],[data-testid="play-button-container"]')){
+                        window.__splPlayRequestedAt=Date.now();
+                    }
+                },true);
+            }
             window.initSpotilolPlayer=function(){
-                if(document.getElementById('spotilolPlayerControls')) return;
-                var npb=document.querySelector('aside[data-testid="now-playing-bar"]');
-                if(!npb) return;
-                npb.style.display='none';
+                var existing=document.getElementById('spotilolPlayerControls');
+                if(existing){
+                    if(existing.__splReady) return;
+                    existing.remove();
+                }
+                var npb=document.querySelector('aside[data-testid="now-playing-bar"], [data-testid="now-playing-bar"]');
+                if(!npb && !document.querySelector('[data-testid="now-playing-widget"], [data-testid="playback-progressbar"], button[data-testid="control-button-playpause"]')) return;
+                var pl=null;
+                try {
 
                 function splFindShuffle(){
                     return (typeof window.splShuffleBtn === 'function') ? window.splShuffleBtn() : document.querySelector('button[data-testid="control-button-shuffle"]');
@@ -117,13 +132,27 @@ object SpotilolPlayer {
 
                 document.body.appendChild(pl);
                 if(window.__splHideEmpty) pl.classList.add('spl-empty');
-                    document.body.appendChild(pl);
-                    
+
                     window.splApplyEmpty=function(){
                         var t=document.getElementById('spl-track');
-                        var empty=!t||!t.textContent||t.textContent==='No track';
-                        if(window.__splHideEmpty&&empty) pl.classList.add('spl-empty');
-                        else pl.classList.remove('spl-empty');
+                        var hasTitle=!!(t && t.textContent && t.textContent!=='No track');
+                        var media=null;
+                        try{
+                            if(typeof window.splActiveMedia==='function') media=window.splActiveMedia();
+                            else if(typeof window.splCurrentTrackSnapshot==='function') media=window.splCurrentTrackSnapshot();
+                        }catch(e){}
+                        var playingNow=false;
+                        try{ if(typeof window.splIsPlaying==='function') playingNow=window.splIsPlaying()===true; }catch(e){}
+                        var widget=document.querySelector('[data-testid="now-playing-widget"]');
+                        var hasWidgetMedia=!!(widget && widget.querySelector(
+                            'a[href*="/track/"], a[data-testid="context-item-link"], img[data-testid="cover-art-image"], a[data-testid="context-item-info-show"]'));
+                        var hasProgress=!!document.querySelector('[data-testid="playback-progressbar"] input[type="range"]');
+                        if(hasTitle || media || playingNow || hasWidgetMedia || hasProgress) pl.__splHadPlayback=true;
+                        var pendingPlay=!!(window.__splPlayRequestedAt && Date.now()-window.__splPlayRequestedAt<20000);
+                        var empty=!!window.__splHideEmpty && !pl.__splHadPlayback && !pendingPlay;
+                        pl.classList.toggle('spl-empty',empty);
+                        // Never hide both Spotify's native bar and our custom player at the same time.
+                        if(npb && pl.__splReady) npb.style.display=empty?'':'none';
                     };
 
                     window.splApplyHideTopBar=function(){
@@ -617,25 +646,35 @@ object SpotilolPlayer {
                         var av=document.getElementById('spl-avtoggle');
 
                         var npb=window.splQ('[data-testid="now-playing-widget"]');
+                        var media=typeof window.splActiveMedia==='function'
+                            ?window.splActiveMedia()
+                            :(typeof window.splCurrentTrackSnapshot==='function'?window.splCurrentTrackSnapshot():null);
                         var imgEl=npb?npb.querySelector('img[data-testid="cover-art-image"]'):null;
-                        if(ci&&imgEl&&imgEl.src&&ci.getAttribute('data-src')!==imgEl.src){
-                            var lo=imgEl.src;
-                            ci.setAttribute('data-src',lo);
-                            if(window.__splFullPlayer){
-                                ci.onerror=function(){ ci.onerror=null; if(ci.getAttribute('data-src')===lo) ci.src=lo; };
-                                ci.src=splHiRes(imgEl);
-                                splTint(lo);
-                            } else {
-                                ci.src=lo;
+                        var newId=media?(media.key||media.id):null;
+                        if(newId && pl.__splDisplayedTrackId!==newId){
+                            pl.__splDisplayedTrackId=newId;
+                            if(tk) tk.textContent='No track';
+                            if(ar) ar.textContent='\u2014';
+                            if(ci){
+                                ci.removeAttribute('src');
+                                ci.removeAttribute('data-src');
                             }
                         }
-
-                        var trackEl=window.splQ('a[data-testid=context-item-link]');
-                        if(tk&&trackEl&&trackEl.textContent&&tk.textContent!==trackEl.textContent) tk.textContent=trackEl.textContent;
-
-                        var artistEl=window.splQ('a[data-testid=context-item-info-artist]');
-                        if(!artistEl) artistEl=window.splQ('a[data-testid=context-item-info-show]');
-                        if(ar&&artistEl&&tk.textContent!=='No track') ar.textContent=artistEl.textContent||'';
+                        if(media){
+                            if(tk&&media.name&&tk.textContent!==media.name) tk.textContent=media.name;
+                            if(ar&&media.artist&&ar.textContent!==media.artist) ar.textContent=media.artist;
+                            var nextCover=media.cover||'';
+                            if(ci&&nextCover&&ci.getAttribute('data-src')!==nextCover){
+                                ci.setAttribute('data-src',nextCover);
+                                if(window.__splFullPlayer){
+                                    ci.onerror=function(){ci.onerror=null;if(ci.getAttribute('data-src')===nextCover) ci.src=nextCover;};
+                                    ci.src=imgEl?splHiRes(imgEl):((typeof window.splUpCoverUrl==='function'&&window.splUpCoverUrl(nextCover))||nextCover);
+                                    splTint(nextCover);
+                                }else{
+                                    ci.src=nextCover;
+                                }
+                            }
+                        }
 
                         var rg=window.splQ('[data-testid="playback-progressbar"] input[type=range]');
                         if(pp||ppm){
@@ -643,8 +682,8 @@ object SpotilolPlayer {
                             var ph=isPlaying
                                 ?'<svg viewBox="0 0 16 16"><path fill="currentColor" d="M2.7 1a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7zm8 0a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7z"/></svg>'
                                 :'<svg viewBox="0 0 16 16"><path fill="currentColor" d="M3 1.713a.7.7 0 0 1 1.05-.607l10.89 6.288a.7.7 0 0 1 0 1.212L4.05 14.894A.7.7 0 0 1 3 14.288z"/></svg>';
-                            if(pp)pp.innerHTML=ph;
-                            if(ppm)ppm.innerHTML=ph;
+                            if(pp&&pp.__splIconState!==isPlaying){pp.innerHTML=ph;pp.__splIconState=isPlaying;}
+                            if(ppm&&ppm.__splIconState!==isPlaying){ppm.innerHTML=ph;ppm.__splIconState=isPlaying;}
                         }
                         if(sh){
                             var sst=splShuffleState();
@@ -924,23 +963,50 @@ object SpotilolPlayer {
                         return Math.floor(t/60)+':'+(t%60<10?'0':'')+t%60;
                     }
 
-                    var rafLastTime=0;
+                    var rafLastTime=0,lastErrLogAt=0;
                     function rafUpdate(timestamp){
-                        if(!window.__splBusy&&!window.__splBg&&timestamp-rafLastTime>100){ splUpdate(); rafLastTime=timestamp; }
+                        if(!pl.isConnected) return;
                         requestAnimationFrame(rafUpdate);
+                        if(window.__splBusy||window.__splBg||timestamp-rafLastTime<=200) return;
+                        rafLastTime=timestamp;
+                        try{
+                            window.splUpdate();
+                        }catch(e){
+                            var now=Date.now();
+                            if(now-lastErrLogAt>10000){
+                                lastErrLogAt=now;
+                                try{ AndBridge.dbg('e','player refresh failed: '+String(e&&e.message||e).slice(0,140)); }catch(_){}
+                            }
+                        }
                     }
                     var splWasOpen=false;
                     try{ splWasOpen=localStorage.getItem('splFullOpen')==='1'; }catch(e){}
                     splSetMini(window.__splFullPlayer?!splWasOpen:!!window.splMiniPref);
+                    pl.__splReady=true;
+                    window.splApplyEmpty();
                     requestAnimationFrame(rafUpdate);
+                } catch(e){
+                    if(pl && pl.parentNode) pl.remove();
+                    if(npb) npb.style.display='';
+                }
             };
             if(document.readyState==='complete') initSpotilolPlayer();
             else window.addEventListener('load',initSpotilolPlayer);
             setInterval(function(){
                 if(window.__splBg||window.__splBusy) return;
-                var npb=document.querySelector('aside[data-testid="now-playing-bar"]');
-                if(npb&&npb.style.display!=='none') initSpotilolPlayer();
+                var pl=document.getElementById('spotilolPlayerControls');
+                if(!pl || !pl.__splReady) initSpotilolPlayer();
+                else if(typeof window.splApplyEmpty==='function'){
+                    try{window.splApplyEmpty();}catch(e){}
+                }
             },3000);
+            if(typeof window.splOnTrackChange==='function'){
+                window.splOnTrackChange(function(){
+                    if(!document.getElementById('spotilolPlayerControls')){
+                        setTimeout(function(){initSpotilolPlayer();},0);
+                    }
+                });
+            }
         
     """
 }

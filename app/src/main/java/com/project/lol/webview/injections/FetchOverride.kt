@@ -122,7 +122,8 @@ object FetchOverride {
                                             var splPlayingId = (typeof window.splPlayingTrackId === 'function')
                                                 ? window.splPlayingTrackId()
                                                 : (window.splTrackId || null);
-                                            if(!splPlayingId || tid === splPlayingId) {
+                                            // Ignore background metadata prefetches when no matching active track is confirmed.
+                                            if(splPlayingId && tid === splPlayingId) {
                                                 window.__curTrackUri = j.canonical_uri;
                                                 window.__curTrackId = tid;
                                                 window.__curTrackName = j.name || null;

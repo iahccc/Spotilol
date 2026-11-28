@@ -41,7 +41,8 @@ object TrackObserver {
 
             function currentId() {
                 if (!root) return null;
-                if (!anchor || !anchor.isConnected) anchor = root.querySelector(LINK);
+                // Query the active widget each time: Spotify can keep the previous anchor connected.
+                anchor = root.querySelector(LINK);
                 if (!anchor) return null;
                 const href = anchor.getAttribute('href');
                 if (!href) return null;
@@ -145,6 +146,7 @@ object TrackObserver {
                 const el = document.querySelector(SEL);
                 if (el && el !== root) attach(el);
                 else if (!el && root) detach();
+                else if (el) check();
             }, 2000);
 
             window.__npStop = stop;
