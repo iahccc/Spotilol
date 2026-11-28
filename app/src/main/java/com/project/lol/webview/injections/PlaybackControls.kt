@@ -7,6 +7,7 @@ object PlaybackControls {
                 window.__splPauseActive = null;
             };
             window.playFromUri = function(uri, contextUri) {
+                window.__splPlayToken = (window.__splPlayToken || 0) + 1;
                 try { window.splAbortPause(); } catch(e) {}
                 var playContext = contextUri || uri;
                 var isLikedSongs = (playContext === 'your_library' || playContext.indexOf('collection') !== -1 || playContext === 'playlists' || playContext === 'spotify:collection:tracks');
@@ -160,28 +161,51 @@ object PlaybackControls {
                     });
                 },900);
             };
+            // Playback can take a moment to recover after Android suspends WebView.
+            // Retry confirmed play requests without blindly toggling unknown state.
+            window.__splPlayToken = 0;
+            window.splRequestPlay = function() {
+                var token = ++window.__splPlayToken;
+                var delays = [0, 650, 1400, 2500];
+                function attempt(index) {
+                    if (token !== window.__splPlayToken) return;
+                    if (typeof window.splIsPlaying === 'function' && window.splIsPlaying() === true) return;
+                    var pb = window.splEnsurePb();
+                    if (pb && !pb.disabled && pb.getAttribute('aria-disabled') !== 'true') {
+                        if (typeof window.splIsPlaying !== 'function' || window.splIsPlaying() === false) pb.click();
+                    }
+                    if (index + 1 < delays.length) {
+                        setTimeout(function() {
+                            if (token !== window.__splPlayToken) return;
+                            if (typeof window.splIsPlaying === 'function' && window.splIsPlaying() === true) return;
+                            attempt(index + 1);
+                        }, delays[index + 1] - delays[index]);
+                    }
+                }
+                attempt(0);
+            };
             window.actPlayPause = function(play) {
-                var cur = (typeof window.splIsPlaying === 'function') ? window.splIsPlaying() : null;
                 if (play === false) {
+                    ++window.__splPlayToken;
                     window.splPauseRetry(0);
                     return;
                 }
                 window.splAbortPause();
-                var pb = window.splEnsurePb();
-                if (!pb) return;
-                if (play === null || typeof play === 'undefined' || cur === null) {
-                    pb.click();
-                } else if (play === true) {
-                    if (!cur) pb.click();
+                if (play === true) {
+                    window.splRequestPlay();
+                    return;
                 }
+                ++window.__splPlayToken;
+                var pb = window.splEnsurePb();
+                if (pb) pb.click();
             };
             window.actSkipBack = function() {
                 var bb = document.querySelector('button[data-testid=control-button-skip-back]');
-                if(bb) { window.splAbortPause(); AndBridge.wakeUp(); bb.click(); }
+                if(bb) { ++window.__splPlayToken; window.splAbortPause(); AndBridge.wakeUp(); bb.click(); }
             };
             window.actSkipForward = function() {
                 var fb = document.querySelector('button[data-testid=control-button-skip-forward]');
-                if(fb) { window.splAbortPause(); AndBridge.wakeUp(); fb.click(); }
+                if(fb) { ++window.__splPlayToken; window.splAbortPause(); AndBridge.wakeUp(); fb.click(); }
             };
             window.splShuffleBtn = function() {
                 var b = document.querySelector('button[data-testid="control-button-shuffle"]');

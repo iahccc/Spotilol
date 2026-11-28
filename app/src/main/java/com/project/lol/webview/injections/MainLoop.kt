@@ -35,6 +35,19 @@ object MainLoop {
                     if(pb) wirePlayBtn(pb);
                 },5000);
 
+                // Initialize media state tracking independently of Spotify's native play button.
+                // Defer to the next macrotask so later injections (AndroidTracker, AutoFeatures, CssHack) are defined.
+                setTimeout(function(){
+                    if(ffDone || typeof window.addAndAuto!=='function' ||
+                       typeof window.addAutoFeatures!=='function' || typeof window.addCSSJSHack!=='function') return;
+                    ffDone=true;
+                    try { AndBridge.manageTShut(true); AndBridge.manageTSleep(false); } catch(e){}
+                    try { addAndAuto(); } catch(e){}
+                    try { addAutoFeatures(); } catch(e){}
+                    try { addCSSJSHack(); } catch(e){}
+                    try { AndBridge.playLoaded(); } catch(e){}
+                },0);
+
                 var tries = 0;
                 var bootIv = setInterval(function(){
                     tries++;
@@ -83,14 +96,7 @@ object MainLoop {
                     }
                 });
 
-                if(!ffDone){
-                    ffDone=true;
-                    AndBridge.manageTShut(true);
-                    AndBridge.manageTSleep(false);
-                    addAndAuto();
-                    addAutoFeatures();
-                    addCSSJSHack();
-                }
+                // Tracker and features are initialized independently above.
                 AndBridge.playLoaded();
             };
             firstFuck();
