@@ -174,21 +174,15 @@ class SpotifyBridge(activityRef: WeakReference<Activity>) {
     @JavascriptInterface
     fun recAdContentIds(json: String?) {
         val payload = json ?: return
-        val arr = try { JSONArray(payload) } catch (e: Exception) { return }
+        val arr = try { JSONArray(payload) } catch (_: Exception) { return }
         val ids = ArrayList<String>(arr.length())
         for (i in 0 until arr.length()) {
             val v = arr.optString(i, "")
             if (v.isNotEmpty()) ids.add(v)
         }
         if (ids.isEmpty()) return
-        val token = NavToken.current()
-        mainHandler.post {
-            if (token != NavToken.current()) {
-                Logger.d(CALL, "recAdContentIds: dropped ${ids.size} stale ids")
-                return@post
-            }
-            if (AdIdStore.addAll(ids)) Logger.d(CALL, "recAdContentIds: ${ids.size}")
-        }
+        // AdIdStore is thread-safe; store immediately to avoid racing the audio request.
+        if (AdIdStore.addAll(ids)) Logger.d(CALL, "recAdContentIds: ${ids.size}")
     }
 
     @JavascriptInterface

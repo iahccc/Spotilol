@@ -45,6 +45,8 @@ class SpotifyWebViewClient(
 
     private var pendingPlayerInjection: Runnable? = null
     private var lastInjectedToken = -1L
+    @Volatile
+    private var silentMp3Bytes: ByteArray? = null
 
     private fun cancelPendingPlayerInjection() {
         pendingPlayerInjection?.let { mainHandler.removeCallbacks(it) }
@@ -304,9 +306,103 @@ class SpotifyWebViewClient(
         handler?.cancel()
     }
 
-    private fun postToLiveView(view: WebView, block: () -> Unit) {
-        val token = NavToken.current()
-        view.post { if (token == NavToken.current()) block() }
+    private fun loadSilentMp3(context: android.content.Context): ByteArray? {
+        silentMp3Bytes?.let { return it }
+        val loaded = runCatching {
+            context.assets?.open("silent.mp3")?.use { it.readBytes() }
+        }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return null
+        silentMp3Bytes = loaded
+        return loaded
+    }
+
+    private fun buildCorsHeaders(request: WebResourceRequest, preflight: Boolean): HashMap<String, String> {
+        val origin = request.requestHeaders.entries
+            .firstOrNull { it.key.equals("Origin", ignoreCase = true) }?.value
+            ?: WEB_PLAYER_ORIGIN
+        val headers = HashMap<String, String>(8)
+        headers["Access-Control-Allow-Origin"] = origin
+        headers["Access-Control-Allow-Credentials"] = "true"
+        headers["Vary"] = "Origin"
+        if (preflight) {
+            headers["Access-Control-Allow-Methods"] = "GET, HEAD, POST, OPTIONS"
+            headers["Access-Control-Allow-Headers"] = request.requestHeaders.entries
+                .firstOrNull { it.key.equals("Access-Control-Request-Headers", ignoreCase = true) }?.value
+                ?: DEFAULT_ALLOWED_HEADERS
+            headers["Access-Control-Max-Age"] = "600"
+        }
+        return headers
+    }
+
+    private fun buildSilentAudioResponse(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+        if (request.method.equals("OPTIONS", ignoreCase = true)) {
+            val headers = buildCorsHeaders(request, preflight = true)
+            headers["Access-Control-Expose-Headers"] = "Content-Length, Content-Range, Accept-Ranges"
+            return WebResourceResponse(
+                "text/plain", "utf-8", 200, "OK", headers, ByteArrayInputStream(ByteArray(0))
+            )
+        }
+        val data = loadSilentMp3(view.context) ?: return null
+        val total = data.size
+        val isHead = request.method.equals("HEAD", ignoreCase = true)
+        val headers = buildCorsHeaders(request, preflight = false)
+        headers["Accept-Ranges"] = "bytes"
+        headers["Cache-Control"] = "no-store"
+        headers["Access-Control-Expose-Headers"] = "Content-Length, Content-Range, Accept-Ranges"
+
+        val rangeHeader = request.requestHeaders.entries
+            .firstOrNull { it.key.equals("Range", ignoreCase = true) }?.value?.trim()
+        if (rangeHeader != null && rangeHeader.startsWith("bytes=", ignoreCase = true)) {
+            val spec = rangeHeader.substring(6).trim()
+            if (!spec.contains(',')) {
+                val parts = spec.split('-', limit = 2)
+                if (parts.size == 2) {
+                    val startStr = parts[0].trim()
+                    val endStr = parts[1].trim()
+                    val range: Pair<Int, Int>? = when {
+                        startStr.isEmpty() && endStr.isNotEmpty() -> {
+                            val suffix = endStr.toLongOrNull()
+                            if (suffix != null && suffix > 0L) {
+                                val start = maxOf(0, total - minOf(suffix, total.toLong()).toInt())
+                                start to (total - 1)
+                            } else null
+                        }
+                        startStr.isNotEmpty() -> {
+                            val start = startStr.toLongOrNull()
+                            val end = if (endStr.isEmpty()) (total - 1).toLong() else endStr.toLongOrNull()
+                            if (start != null && end != null && start >= 0L && end >= start) {
+                                if (start >= total.toLong()) -1 to -1
+                                else start.toInt() to minOf(end, (total - 1).toLong()).toInt()
+                            } else null
+                        }
+                        else -> null
+                    }
+                    if (range != null) {
+                        if (range.first < 0) {
+                            headers["Content-Range"] = "bytes */$total"
+                            headers["Content-Length"] = "0"
+                            return WebResourceResponse(
+                                "audio/mpeg", null, 416, "Range Not Satisfiable",
+                                headers, ByteArrayInputStream(ByteArray(0))
+                            )
+                        }
+                        val slice = data.copyOfRange(range.first, range.second + 1)
+                        headers["Content-Range"] = "bytes ${range.first}-${range.second}/$total"
+                        headers["Content-Length"] = slice.size.toString()
+                        val body = if (isHead) ByteArray(0) else slice
+                        return WebResourceResponse(
+                            "audio/mpeg", null, 206, "Partial Content",
+                            headers, ByteArrayInputStream(body)
+                        )
+                    }
+                }
+            }
+        }
+
+        headers["Content-Length"] = total.toString()
+        val body = if (isHead) ByteArray(0) else data
+        return WebResourceResponse(
+            "audio/mpeg", null, 200, "OK", headers, ByteArrayInputStream(body)
+        )
     }
 
     override fun shouldInterceptRequest(
@@ -316,36 +412,30 @@ class SpotifyWebViewClient(
         val url = request.url.toString()
 
         if (isAnalyticsDomain(url)) {
-            val origin = request.requestHeaders.entries
-                .firstOrNull { it.key.equals("Origin", ignoreCase = true) }?.value
-                ?: WEB_PLAYER_ORIGIN
-            val headers = HashMap<String, String>(8)
-            headers["Access-Control-Allow-Origin"] = origin
-            headers["Access-Control-Allow-Credentials"] = "true"
             if (request.method.equals("OPTIONS", ignoreCase = true)) {
-                headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-                headers["Access-Control-Allow-Headers"] = request.requestHeaders.entries
-                    .firstOrNull { it.key.equals("Access-Control-Request-Headers", ignoreCase = true) }?.value
-                    ?: DEFAULT_ALLOWED_HEADERS
-                headers["Access-Control-Max-Age"] = "600"
-                return WebResourceResponse("text/plain", "utf-8", 200, "OK", headers,
-                    ByteArrayInputStream(ByteArray(0)))
+                return WebResourceResponse(
+                    "text/plain", "utf-8", 200, "OK",
+                    buildCorsHeaders(request, preflight = true),
+                    ByteArrayInputStream(ByteArray(0))
+                )
             }
+            val headers = buildCorsHeaders(request, preflight = false)
             headers["Content-Type"] = "application/json"
-            return WebResourceResponse("application/json", "utf-8", 200, "OK", headers,
-                ByteArrayInputStream(EMPTY_JSON))
+            return WebResourceResponse(
+                "application/json", "utf-8", 200, "OK", headers, ByteArrayInputStream(EMPTY_JSON)
+            )
         }
 
-        if (AdIdStore.matches(url)) {
-            postToLiveView(view) { view.evaluateJavascript("AndBridge.deferMessage('adblock')", null) }
-            val silent = view.context.assets?.open("silent.mp3") ?: return null
-            return WebResourceResponse("audio/mpeg", null, silent)
+        // Silence only confirmed ad MP3 streams (by exact ad file ID or explicit ad CDN)
+        // with proper CORS and HTTP Range headers. Never probe generic music CDNs synchronously.
+        val matchedAdId = AdIdStore.matches(url)
+        if (shouldSilenceAdAudio(url, matchedAdId)) {
+            Logger.d(TAG, "ad audio silenced (byId=$matchedAdId)")
+            return buildSilentAudioResponse(view, request)
         }
 
-        // Only ad-audio candidates and Google auth URLs need the native sniff below.
-        // Everything else goes straight to the WebView, which would otherwise fetch
-        // it a second time after this blocking request returns null.
-        if (!isAdAudioUrl(url) && !isGoogleAuthUrl(url)) return null
+        // Keep cookie sync for Google sign-in only; leave all regular Spotify media untouched.
+        if (!isGoogleAuthUrl(url)) return null
         try {
             val conn = URL(url).openConnection() as HttpURLConnection
             try {
@@ -353,54 +443,31 @@ class SpotifyWebViewClient(
                 conn.instanceFollowRedirects = true
                 conn.connectTimeout = 5000
                 conn.readTimeout = 5000
-                val isGoogle = isGoogleAuthUrl(url)
                 for ((k, v) in request.requestHeaders) {
                     val lk = k.lowercase(Locale.ROOT)
-                    if (lk != "x-requested-with" && lk != "sec-gpc" && !lk.startsWith("sec-ch-ua") &&
-                        !(isGoogle && lk == "user-agent")
-                    ) {
+                    if (lk != "x-requested-with" && lk != "sec-gpc" && !lk.startsWith("sec-ch-ua") && lk != "user-agent") {
                         conn.setRequestProperty(k, v)
                     }
                 }
-                if (isGoogle) {
-                    conn.setRequestProperty("User-Agent", DESKTOP_UA)
-                    val cookie = CookieManager.getInstance().getCookie(url)
-                    if (!cookie.isNullOrEmpty()) conn.setRequestProperty("Cookie", cookie)
-                }
+                conn.setRequestProperty("User-Agent", DESKTOP_UA)
+                val cookie = CookieManager.getInstance().getCookie(url)
+                if (!cookie.isNullOrEmpty()) conn.setRequestProperty("Cookie", cookie)
                 conn.setRequestProperty("sec-gpc", "1")
                 conn.setRequestProperty("sec-ch-ua-platform", "\"Windows\"")
                 conn.setRequestProperty("sec-ch-ua-mobile", "?0")
                 conn.setRequestProperty("sec-ch-ua", "\"Not;A=Brand\";v=\"8\", \"Chromium\";v=\"150\", \"Google Chrome\";v=\"150\"")
                 conn.connect()
-                if (isGoogle) {
-                    conn.headerFields.forEach { (key, values) ->
-                        if (key != null && key.equals("Set-Cookie", ignoreCase = true)) {
-                            values.forEach { CookieManager.getInstance().setCookie(url, it) }
-                        }
+                conn.headerFields.forEach { (key, values) ->
+                    if (key != null && key.equals("Set-Cookie", ignoreCase = true)) {
+                        values.forEach { CookieManager.getInstance().setCookie(url, it) }
                     }
-                    CookieManager.getInstance().flush()
                 }
-                val contentType = conn.contentType
-                if (contentType == "audio/mpeg" &&
-                    !url.contains("podz-content") && !url.contains("gew4-spclient") &&
-                    isAdAudioUrl(url)
-                ) {
-                    postToLiveView(view) { view.evaluateJavascript("AndBridge.deferMessage('adblock')", null) }
-                    val silent = view.context.assets?.open("silent.mp3") ?: return null
-                    return WebResourceResponse("audio/mpeg", null, silent)
-                }
+                CookieManager.getInstance().flush()
             } finally {
                 conn.disconnect()
             }
         } catch (_: Exception) {
             return null
-        }
-
-        val adMatch = matchAdCdn(url)
-        if (adMatch != null) {
-            postToLiveView(view) { view.evaluateJavascript("AndBridge.deferMessage('adblock')", null) }
-            val silent = view.context.assets?.open("silent.mp3") ?: return null
-            return WebResourceResponse("audio/mpeg", null, silent)
         }
         return null
     }
@@ -659,7 +726,7 @@ class SpotifyWebViewClient(
         private val LOGIN_PATH = Regex("^/(?:[a-zA-Z0-9]{2,8}(?:-[a-zA-Z0-9]{2,8})?/)?login/?$")
         private val EMPTY_JSON = "{}".toByteArray()
         private const val DEFAULT_ALLOWED_HEADERS =
-            "content-type, client-token, authorization, accept, app-platform, spotify-app-version"
+            "content-type, client-token, authorization, accept, app-platform, spotify-app-version, range"
         private const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
         private val REC_ACC_JS = """
