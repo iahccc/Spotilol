@@ -164,10 +164,76 @@ test('AdStateHook progressively recovers stalled or errored ad playback without 
   rt.api.checkAdPlayback();
   assert.deepEqual(rt.actions[1], ['playFromUri', 'spotify:track:AAAAAAAAAAAAAAAAAAAAAA']);
 
-  // Further checks do not loop past MAX_RECOVER_TRIES.
+  // Recovery is not capped at 3 tries: a long network outage must not
+  // exhaust the budget. It keeps retrying with backoff instead.
   clock += 10000;
   rt.api.checkAdPlayback();
-  assert.equal(rt.actions.length, 2);
+  assert.equal(rt.actions.length, 3);
+  assert.deepEqual(rt.actions[2], ['playFromUri', 'spotify:track:AAAAAAAAAAAAAAAAAAAAAA']);
+});
+
+test('AdStateHook force-resumes when silent ad ended but slot never advances', () => {
+  let clock = 1000;
+  const media = {
+    muted: false, ended: true, paused: true, error: null,
+    currentSrc: 'https://cdn/ad.mp3', currentTime: 1, duration: 1,
+    play: () => Promise.resolve(), load: () => {},
+  };
+  const rt = setupAdStateHook({ mediaEls: [media], nowFn: () => clock });
+  rt.emit('trackchange', 'spotify:track:AAAAAAAAAAAAAAAAAAAAAA');
+  rt.api.setAdActive(true);
+
+  rt.api.checkAdPlayback(); // ended just observed, grace period
+  clock += 2000;
+  rt.api.checkAdPlayback(); // still within grace
+  assert.equal(rt.actions.length, 0);
+  clock += 2000;
+  rt.api.checkAdPlayback(); // grace expired -> fresh-context play
+  assert.deepEqual(rt.actions[0], ['playFromUri', 'spotify:track:AAAAAAAAAAAAAAAAAAAAAA']);
+});
+
+test('AdStateHook does not burn recovery tries while ad media is merely paused', () => {
+  let clock = 1000;
+  let playCalls = 0;
+  const media = {
+    muted: false, ended: false, paused: true, error: null,
+    currentSrc: 'https://cdn/ad.mp3', currentTime: 3, duration: 30,
+    play: () => { playCalls++; return Promise.resolve(); }, load: () => {},
+  };
+  const rt = setupAdStateHook({ mediaEls: [media], nowFn: () => clock });
+  rt.emit('trackchange', 'spotify:track:AAAAAAAAAAAAAAAAAAAAAA');
+  rt.api.setAdActive(true);
+
+  rt.api.checkAdPlayback();
+  clock += 10000; // > STALL_MS but paused, not stalled
+  rt.api.checkAdPlayback();
+  assert.equal(playCalls, 0);
+  assert.equal(rt.actions.length, 0);
+
+  clock += 10000; // paused inside ad slot too long -> deadlock, force resume
+  rt.api.checkAdPlayback();
+  assert.deepEqual(rt.actions[0], ['playFromUri', 'spotify:track:AAAAAAAAAAAAAAAAAAAAAA']);
+});
+
+test('AdStateHook force-resumes an ad slot that outlives the hard cap', () => {
+  let clock = 1000;
+  const media = {
+    muted: false, ended: false, paused: false, error: null,
+    currentSrc: 'https://cdn/ad.mp3', currentTime: 0, duration: 30,
+    play: () => Promise.resolve(), load: () => {},
+  };
+  const rt = setupAdStateHook({ mediaEls: [media], nowFn: () => clock });
+  rt.emit('trackchange', 'spotify:track:AAAAAAAAAAAAAAAAAAAAAA');
+  rt.api.setAdActive(true);
+
+  // Media keeps "progressing" (looping silent file) so stall logic never
+  // fires, but the slot itself is far older than any real ad.
+  for (let i = 0; i < 31; i++) {
+    clock += 2000;
+    media.currentTime += 0.5;
+    rt.api.checkAdPlayback();
+  }
+  assert.deepEqual(rt.actions[0], ['playFromUri', 'spotify:track:AAAAAAAAAAAAAAAAAAAAAA']);
 });
 
 test('native ad interceptor drops synchronous /audio/ sniffing and serves CORS + Range headers', () => {

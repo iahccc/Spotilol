@@ -21,7 +21,10 @@ object AdStateHook {
             var MAX_JSON = 8000000;
             var STALL_MS = 8000;
             var RECOVER_COOLDOWN_MS = 5000;
-            var MAX_RECOVER_TRIES = 3;
+            var RECOVER_COOLDOWN_MAX_MS = 30000;
+            var ENDED_GRACE_MS = 3000;
+            var PAUSED_GRACE_MS = 15000;
+            var AD_SLOT_MAX_MS = 60000;
             var knownIds = Object.create(null);
             var idOrder = [];
             var lastPub = '';
@@ -34,6 +37,9 @@ object AdStateHook {
             var lastMusicUri = null;
             var lastMediaTime = -1;
             var stalledSince = 0;
+            var endedSince = 0;
+            var pausedSince = 0;
+            var adActiveSince = 0;
             var lastRecoverAt = 0;
             var recoverTries = 0;
 
@@ -190,15 +196,40 @@ object AdStateHook {
             function resetRecoveryState() {
                 lastMediaTime = -1;
                 stalledSince = 0;
+                endedSince = 0;
+                pausedSince = 0;
                 recoverTries = 0;
             }
 
-            function attemptAdRecovery(el, hasError) {
+            function recoverCooldownMs() {
+                if (recoverTries < 3) return RECOVER_COOLDOWN_MS;
+                var ms = RECOVER_COOLDOWN_MS * Math.pow(2, recoverTries - 3);
+                return Math.min(ms, RECOVER_COOLDOWN_MAX_MS);
+            }
+
+            function forceResumeMusic() {
+                var resumeUri = lastMusicUri || window.splTrackUri || window.__curTrackUri || null;
+                if (resumeUri && typeof window.playFromUri === 'function') {
+                    try { window.playFromUri(resumeUri); return true; } catch (e) {}
+                }
+                if (typeof window.actSkipForward === 'function') {
+                    try { window.actSkipForward(); return true; } catch (e) {}
+                }
+                return false;
+            }
+
+            function attemptAdRecovery(el, hasError, forceResume) {
                 var now = Date.now();
-                if (recoverTries >= MAX_RECOVER_TRIES || now - lastRecoverAt < RECOVER_COOLDOWN_MS) return;
+                if (now - lastRecoverAt < recoverCooldownMs()) return;
                 lastRecoverAt = now;
                 recoverTries++;
                 try { AndBridge.dbg('w', 'ad stall recovery #' + recoverTries + (hasError ? ' (error)' : '')); } catch (e) {}
+
+                // Deadlocked slot (media ended/paused/too long): seeking the ad
+                // element cannot help, go straight to a fresh-context play.
+                if (forceResume) {
+                    if (forceResumeMusic()) return;
+                }
 
                 // Step 1: if the ad audio element is seekable and not errored, nudge it to end or play.
                 if (recoverTries === 1 && el && !hasError) {
@@ -214,7 +245,7 @@ object AdStateHook {
                 }
 
                 // Step 2: try a normal resume (or reload errored element) before forcing track replay.
-                if (recoverTries < MAX_RECOVER_TRIES) {
+                if (recoverTries < 3) {
                     if (hasError && el && typeof el.load === 'function') {
                         try { el.load(); } catch (e) {}
                     }
@@ -224,13 +255,7 @@ object AdStateHook {
                 }
 
                 // Step 3: last resort for a deadlocked ad slot — re-trigger last known music track.
-                var resumeUri = lastMusicUri || window.splTrackUri || window.__curTrackUri || null;
-                if (resumeUri && typeof window.playFromUri === 'function') {
-                    try { window.playFromUri(resumeUri); return; } catch (e) {}
-                }
-                if (typeof window.actSkipForward === 'function') {
-                    try { window.actSkipForward(); } catch (e) {}
-                }
+                forceResumeMusic();
             }
 
             function checkAdPlayback() {
@@ -244,7 +269,16 @@ object AdStateHook {
                 } catch (e) {}
 
                 muteAdMedia(true);
+                var now = Date.now();
                 var el = activeMediaEl();
+
+                // Hard cap: an ad slot that outlives any real ad is deadlocked
+                // server-side (e.g. socket dropped mid-ad). Force a fresh
+                // context play, the same action that unsticks it manually.
+                if (adActiveSince && now - adActiveSince >= AD_SLOT_MAX_MS) {
+                    attemptAdRecovery(el, false, true);
+                    return;
+                }
                 if (!el) return;
 
                 var hasError = !!el.error;
@@ -253,12 +287,30 @@ object AdStateHook {
                     return;
                 }
                 if (el.ended) {
-                    stalledSince = 0;
+                    // Silent replacement ended but the slot did not advance:
+                    // give the state machine a short grace, then force resume.
+                    // (Previously this returned forever and the slot deadlocked.)
+                    if (!endedSince) endedSince = now;
+                    else if (now - endedSince >= ENDED_GRACE_MS) {
+                        attemptAdRecovery(el, false, true);
+                    }
                     return;
                 }
+                endedSince = 0;
+
+                if (el.paused) {
+                    // Paused is not stalled; do not burn recovery tries on it.
+                    // Only a long pause inside an ad slot counts as deadlock.
+                    stalledSince = 0;
+                    if (!pausedSince) pausedSince = now;
+                    else if (now - pausedSince >= PAUSED_GRACE_MS) {
+                        attemptAdRecovery(el, false, true);
+                    }
+                    return;
+                }
+                pausedSince = 0;
 
                 var ct = Number(el.currentTime || 0);
-                var now = Date.now();
                 if (lastMediaTime >= 0 && Math.abs(ct - lastMediaTime) < 0.05) {
                     if (!stalledSince) stalledSince = now;
                     else if (now - stalledSince >= STALL_MS) {
@@ -266,6 +318,8 @@ object AdStateHook {
                         attemptAdRecovery(el, false);
                     }
                 } else {
+                    // Real progress: the slot is alive, reset recovery budget.
+                    if (lastMediaTime >= 0 && ct > lastMediaTime) recoverTries = 0;
                     lastMediaTime = ct;
                     stalledSince = 0;
                 }
@@ -279,6 +333,7 @@ object AdStateHook {
                 }
                 adActive = next;
                 window.__splAdActive = adActive;
+                adActiveSince = adActive ? Date.now() : 0;
                 resetRecoveryState();
                 if (adWatchTimer) { clearInterval(adWatchTimer); adWatchTimer = null; }
                 if (adActive) {
